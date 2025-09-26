@@ -1,0 +1,239 @@
+// PreziCloneWithAI.jsx
+// React component (single-file) that extends the original Prezi Clone with a simple AI assistant.
+// It implements a chat sidebar that sends prompts to a backend endpoint (/api/generate).
+// The backend (example Node/Express code included at the bottom) calls the OpenAI API to generate
+// presentation content (nodes) in JSON. The frontend receives that JSON and adds nodes to the canvas.
+
+import React, { useRef, useState, useEffect } from "react";
+
+export default function PreziCloneWithAI() {
+  // --- Canvas state (same base as before) ---
+  const stageRef = useRef(null);
+  const [scale, setScale] = useState(1);
+  const [offset, setOffset] = useState({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState(false);
+  const panStart = useRef({ x: 0, y: 0 });
+  const offsetStart = useRef({ x: 0, y: 0 });
+  const [animating, setAnimating] = useState(false);
+
+  // The nodes array is editable; AI will push new nodes here
+  const [nodes, setNodes] = useState([
+    { id: "title", x: 0, y: 0, w: 700, h: 200, html: <h1 className="text-4xl font-bold">Mi Presentación estilo Prezi</h1> },
+  ]);
+
+  // Simple frame presets computed from nodes (center and others)
+  const frames = [
+    { id: "f1", title: "Inicio", x: 0, y: 0, scale: 1.0 },
+  ];
+
+  // --- Camera animate to frame ---
+  function goToFrame(target) {
+    if (animating) return;
+    setAnimating(true);
+    const start = { x: offset.x, y: offset.y, s: scale };
+    const end = { x: target.x, y: target.y, s: target.scale };
+    const duration = 900;
+    const startTime = performance.now();
+    function ease(t) { return t < 0.5 ? 2*t*t : -1 + (4-2*t)*t; }
+    function frame(now) {
+      const t = Math.min(1, (now - startTime) / duration);
+      const e = ease(t);
+      setOffset({ x: start.x + (end.x - start.x) * e, y: start.y + (end.y - start.y) * e });
+      setScale(start.s + (end.s - start.s) * e);
+      if (t < 1) requestAnimationFrame(frame); else setAnimating(false);
+    }
+    requestAnimationFrame(frame);
+  }
+
+  // --- Panning & Zoom handlers (same as before) ---
+  function onPointerDown(e) {
+    if (animating) return;
+    setIsPanning(true);
+    panStart.current = { x: e.clientX, y: e.clientY };
+    offsetStart.current = { ...offset };
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp, { once: true });
+  }
+  function onPointerMove(e) {
+    if (!isPanning) return;
+    const dx = e.clientX - panStart.current.x;
+    const dy = e.clientY - panStart.current.y;
+    setOffset({ x: offsetStart.current.x + dx / scale, y: offsetStart.current.y + dy / scale });
+  }
+  function onPointerUp() { setIsPanning(false); window.removeEventListener("pointermove", onPointerMove); }
+  function onWheel(e) {
+    e.preventDefault();
+    const delta = -e.deltaY;
+    const zoomFactor = Math.exp(delta * 0.0012);
+    const newScale = Math.max(0.2, Math.min(3, scale * zoomFactor));
+    const rect = stageRef.current.getBoundingClientRect();
+    const mouseX = e.clientX - rect.left;
+    const mouseY = e.clientY - rect.top;
+    const wx = (mouseX - rect.width / 2) / scale - offset.x;
+    const wy = (mouseY - rect.height / 2) / scale - offset.y;
+    const nx = offset.x - (wx * (1 / newScale - 1 / scale));
+    const ny = offset.y - (wy * (1 / newScale - 1 / scale));
+    setScale(newScale); setOffset({ x: nx, y: ny });
+  }
+
+  const stageTransform = () => `translate(${offset.x * scale}px, ${offset.y * scale}px) scale(${scale})`;
+  const itemStyle = (node) => ({ position: "absolute", left: `calc(50% + ${node.x}px)`, top: `calc(50% + ${node.y}px)`, width: node.w, height: node.h, transform: "translate(-50%,-50%)" });
+
+  // --- AI Chat state ---
+  const [chat, setChat] = useState([]); // messages [{role:'user'|'assistant', text}]
+  const [input, setInput] = useState("");
+  const [loadingAI, setLoadingAI] = useState(false);
+
+  // Add node helper (keeps unique ids)
+  function addNodesFromAI(newNodes) {
+    // newNodes expected shape: [{id, x, y, w, h, type: 'text'|'image', content: '...'}]
+    setNodes((prev) => {
+      const next = [...prev];
+      for (const n of newNodes) {
+        const generatedId = n.id || `ai-${Date.now()}-${Math.floor(Math.random()*1000)}`;
+        const html = n.type === 'image' ? <img src={n.content} alt="AI image" style={{width:'100%', height:'100%', objectFit:'cover'}}/> : <div><h3 className="text-lg font-semibold">{n.title || 'Texto'}</h3><p>{n.content}</p></div>;
+        next.push({ id: generatedId, x: n.x || (Math.random()*800-400), y: n.y || (Math.random()*600-300), w: n.w || 360, h: n.h || 140, html });
+      }
+      return next;
+    });
+  }
+
+  // Send prompt to backend which calls OpenAI
+  async function sendPrompt(prompt) {
+    setLoadingAI(true);
+    setChat((c) => [...c, { role: 'user', text: prompt }]);
+    try {
+      const res = await fetch('/api/generate', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt })
+      });
+      if (!res.ok) throw new Error(await res.text());
+      const data = await res.json();
+      // Expect data to include: { answer: string, nodes: [...] }
+      setChat((c) => [...c, { role: 'assistant', text: data.answer }]);
+      if (data.nodes && Array.isArray(data.nodes)) addNodesFromAI(data.nodes);
+    } catch (err) {
+      console.error('AI error', err);
+      setChat((c) => [...c, { role: 'assistant', text: 'Error: ' + String(err) }]);
+    } finally { setLoadingAI(false); }
+  }
+
+  function handleSubmit(e) { e.preventDefault(); if (!input.trim()) return; sendPrompt(input.trim()); setInput(''); }
+
+  // --- Basic UI ---
+  return (
+    <div className="w-full h-screen flex">
+      {/* AI Sidebar */}
+      <aside className="w-80 bg-white border-r p-3 flex flex-col gap-3">
+        <h3 className="font-bold text-lg">Asistente IA</h3>
+        <div className="flex-1 overflow-auto p-1 border rounded bg-gray-50">
+          {chat.length === 0 ? <div className="text-sm text-gray-500">Escribe un prompt, por ejemplo: "Crea 5 diapositivas sobre energía solar"</div> : (
+            chat.map((m, i) => (
+              <div key={i} className={`mb-2 p-2 rounded ${m.role==='user'?'bg-blue-50 text-black':'bg-gray-100 text-black'}`}>
+                <div className="text-xs text-gray-500">{m.role}</div>
+                <div className="text-sm">{m.text}</div>
+              </div>
+            ))
+          )}
+        </div>
+
+        <form onSubmit={handleSubmit} className="flex gap-2">
+          <input value={input} onChange={(e) => setInput(e.target.value)} placeholder="Escribe algo..." className="flex-1 p-2 border rounded" />
+          <button type="submit" className="px-3 py-2 bg-blue-600 text-white rounded" disabled={loadingAI}>{loadingAI ? '...' : 'Generar'}</button>
+        </form>
+
+        <div className="text-xs text-gray-500">La IA crea nodos y los añade al lienzo. Necesitas un backend con una API key de OpenAI.</div>
+      </aside>
+
+      {/* Stage */}
+      <div className="flex-1 relative overflow-hidden" ref={stageRef} onPointerDown={onPointerDown} onWheel={onWheel}>
+        <div className="absolute inset-0 bg-gradient-to-b from-white to-gray-100">
+          <svg className="absolute inset-0 w-full h-full" preserveAspectRatio="none">
+            <defs>
+              <pattern id="grid" width="80" height="80" patternUnits="userSpaceOnUse">
+                <path d="M 80 0 L 0 0 0 80" fill="none" stroke="#e6e6e6" strokeWidth="1" />
+              </pattern>
+            </defs>
+            <rect width="100%" height="100%" fill="url(#grid)" />
+          </svg>
+        </div>
+
+        <div className="absolute inset-0 flex items-center justify-center">
+          <div className="relative w-full h-full" style={{ transformOrigin: '50% 50%' }}>
+            <div className="absolute" style={{ left: '50%', top: '50%', transform: stageTransform() }}>
+              {nodes.map((n) => (
+                <div key={n.id} style={itemStyle(n)}>
+                  <div className="p-4 bg-white rounded-2xl shadow-lg border" style={{ width: n.w, height: n.h }}>{n.html}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+      </div>
+    </div>
+  );
+}
+
+/* ---------------------
+   Example backend (Node/Express)
+   Save as server.js (or adapt to your framework). This endpoint calls OpenAI and returns
+   a JSON with 'answer' and 'nodes'[] where each node is {type, title, content, x, y, w, h}.
+
+   IMPORTANT: set process.env.OPENAI_API_KEY with your key before running.
+
+   npm install express node-fetch
+
+   NOTE: This is a simple example. In production, secure your API key and add rate limits.
+   --------------------- */
+
+/*
+const express = require('express');
+const fetch = require('node-fetch');
+const app = express();
+app.use(express.json());
+
+app.post('/api/generate', async (req, res) => {
+  const { prompt } = req.body;
+  if (!prompt) return res.status(400).send('missing prompt');
+  try {
+    // Example: ask the model to output JSON with nodes
+    const system = `Eres un asistente que genera contenido para una presentación prezi-like.
+    Responde con un JSON que contenga two fields: answer (string) y nodes (array).
+    Cada node debe tener: type ('text'|'image'), title (optional), content (text or image url), x (number), y (number), w, h.
+    Devuelve SOLO JSON.`;
+
+    const body = {
+      model: 'gpt-4o-mini',
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: `Genera nodos para: ${prompt}` }
+      ],
+      temperature: 0.8,
+      max_tokens: 800
+    };
+
+    const r = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${process.env.OPENAI_API_KEY}` }, body: JSON.stringify(body)
+    });
+    const json = await r.json();
+    // The model reply should be the JSON text
+    const text = json.choices && json.choices[0] && json.choices[0].message && json.choices[0].message.content;
+    // Try to parse it
+    let parsed = { answer: 'No se generó JSON válido', nodes: [] };
+    try { parsed = JSON.parse(text); } catch(e) { parsed.answer = text; }
+    return res.json(parsed);
+  } catch (err) {
+    console.error(err); return res.status(500).send(String(err));
+  }
+});
+
+app.listen(3000, () => console.log('Server listening on http://localhost:3000'));
+*/
+
+/* ---------------------
+   Tips to run locally
+   1) Start backend (node server.js) on port 3000.
+   2) In dev, configure a proxy from Vite/CRA to http://localhost:3000 so /api/generate works.
+   3) Set OPENAI_API_KEY in env before starting backend.
+   4) Example prompt: "Crea 5 diapositivas sobre energía solar: título, 3 bullets por diapositiva y una imagen sugerida."
+   --------------------- */
